@@ -16,7 +16,7 @@ class DataFactory:
 
     def load_data(self, verbose=True) -> pd.DataFrame:
         # Busca recursiva por imagens .pgm em benign e cancer
-        image_files = glob(os.path.join(self.img_path, "**", "*.pgm"), recursive=True)
+        image_files = sorted(glob(os.path.join(self.img_path, "**", "*.pgm"), recursive=True))
         if not image_files:
             raise FileNotFoundError(f"Nenhum arquivo .pgm encontrado em {self.img_path}")
         if verbose:
