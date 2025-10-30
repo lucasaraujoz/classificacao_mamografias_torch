@@ -14,6 +14,7 @@ import os
 import json
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
+from sklearn.metrics import roc_curve
 
 class TrainAndEvalWorker:
     def __init__(self, config:dict):
@@ -23,7 +24,7 @@ class TrainAndEvalWorker:
                 'learning_rate': 1e-3,
                 'weight_decay': 1e-4,
                 'batch_size': 16,
-                'num_epochs': 15,
+                'num_epochs': 3,
                 'device': 'cuda' if torch.cuda.is_available() else 'cpu',
             }
         else:
@@ -64,13 +65,13 @@ class TrainAndEvalWorker:
         train_accuracy = 100. * train_correct / train_total
         avg_train_loss = train_loss / len(train_loader)
 
-        val_loss, val_auc, val_threshold = self.validate(val_loader)
+        val_loss, val_auc, val_threshold, val_acc, val_prec, val_rec, val_f1 = self.validate(val_loader)
 
         print(f'Train Loss: {avg_train_loss:.4f}, Train Acc: {train_accuracy:.2f}%, Val AUC: {val_auc:.4f}')
 
         self.scheduler.step(val_loss)
-        
-        return train_accuracy, avg_train_loss, val_loss, val_auc, val_threshold
+
+        return train_accuracy, avg_train_loss, val_loss, val_auc, val_threshold, val_acc, val_prec, val_rec, val_f1
 
 
 
@@ -107,11 +108,15 @@ class TrainAndEvalWorker:
         except:
             best_threshold = 0.5  # fallback caso falte classe
 
+        THRESHOLD = 0.5 #TODO usar best_threshold ou 0.5 na validação??? 
         avg_val_loss = val_loss / len(val_loader)
+        # Métricas 
+        acc = accuracy_score(all_targets, all_outputs > THRESHOLD)
+        precision = precision_score(all_targets, all_outputs > THRESHOLD, zero_division=0)
+        recall = recall_score(all_targets, all_outputs > THRESHOLD, zero_division=0)
+        f1 = f1_score(all_targets, all_outputs > THRESHOLD, zero_division=0)
 
-        return avg_val_loss, auc, best_threshold
-
-
+        return avg_val_loss, auc, best_threshold, acc, precision, recall, f1
 
     def setup_finetuning(self):
         for param in self.model.parameters():
@@ -163,14 +168,14 @@ class TrainAndEvalWorker:
             train_fold_dataset = ROPSubset(train_fold_dataset, transform=rop_dataset.train_transformations, apply_clahe=True)
             val_fold_dataset = ROPSubset(val_fold_dataset, transform=rop_dataset.val_and_test_transformations, apply_clahe=True)
 
-            labels = [sample[1] for sample in train_fold_dataset]  # supondo (img, label, id)
-            class_sample_count = np.array([len(np.where(labels == t)[0]) for t in np.unique(labels)])
-            weight = 1. / class_sample_count
-            samples_weight = np.array([weight[int(t)] for t in labels])
-            samples_weight = torch.from_numpy(samples_weight).double()
-            print(f"Samples weight distribution: {samples_weight}")
+            # labels = [sample[1] for sample in train_fold_dataset]  # supondo (img, label, id)
+            # class_sample_count = np.array([len(np.where(labels == t)[0]) for t in np.unique(labels)])
+            # weight = 1. / class_sample_count
+            # samples_weight = np.array([weight[int(t)] for t in labels])
+            # samples_weight = torch.from_numpy(samples_weight).double()
+            # print(f"Samples weight distribution: {samples_weight}")
 
-            sampler = WeightedRandomSampler(samples_weight, len(samples_weight))
+            # sampler = WeightedRandomSampler(samples_weight, len(samples_weight))
             train_loader = DataLoader(
                 train_fold_dataset, 
                 batch_size=self.config.get('batch_size', 32),
@@ -211,7 +216,8 @@ class TrainAndEvalWorker:
 
             for epoch in range(epochs):
                 print(f'\nEpoch {epoch+1}/{epochs}')
-                train_acc, train_loss, val_loss, val_auc, val_threshold = self.train_epoch(train_loader, val_loader)
+                train_acc, train_loss, val_loss, val_auc, val_threshold, val_acc, val_prec, val_rec, val_f1 = \
+                    self.train_epoch(train_loader, val_loader)
 
                 # guardar o loss
                 train_losses.append(train_loss)
@@ -251,8 +257,19 @@ class TrainAndEvalWorker:
             fold_results.append({
                 'fold': fold+1,
                 'best_val_auc': float(best_val_auc),
-                'best_threshold': float(best_threshold_fold)
+                'best_threshold': float(best_threshold_fold),
+                'val_accuracy': float(val_acc),
+                'val_precision': float(val_prec),
+                'val_recall': float(val_rec),
+                'val_f1': float(val_f1),
+                'val_auc': float(val_auc)
             })
+
+            # salvar o modelo do fold atual
+            os.makedirs("saved_models/folds", exist_ok=True)
+            fold_model_path = f"saved_models/folds/model_fold_{fold+1}.pth"
+            torch.save(self.model.state_dict(), fold_model_path)
+            print(f"Modelo do Fold {fold+1} salvo em {fold_model_path}")
         
         # calcula média dos thresholds ótimos por fold e guarda em self (usado depois em evaluate)
         if len(best_thresholds_per_fold) > 0:
@@ -264,6 +281,7 @@ class TrainAndEvalWorker:
                     f.write(str(self.avg_threshold))
             except Exception:
                 pass
+        
 
         if best_model_state is not None:
             torch.save(best_model_state, 'saved_models/best_model_efficientNET.pth')
@@ -272,9 +290,147 @@ class TrainAndEvalWorker:
         print(f'\nCross-Validation Results:')
         print(f'Average AUC: {avg_auc:.4f}')
 
-        return fold_results
 
-    def evaluate(self, test_dataset, model_path=None):
+        if fold_results:
+            df = pd.DataFrame(fold_results)
+            summary = df[['val_accuracy', 'val_precision', 'val_recall', 'val_f1', 'val_auc']].agg(['mean', 'std'])
+            print("\n==== Resultados Médios (Validação) ====")
+            print(summary)
+
+            os.makedirs("saved_models/metrics", exist_ok=True)
+            summary_path = os.path.join("saved_models/metrics", "crossval_summary.json")
+            df.to_json(summary_path.replace(".json", "_per_fold.json"), orient="records", indent=2)
+            summary.to_json(summary_path, indent=2)
+            print(f"Métricas salvas em {summary_path}")
+
+        return fold_results
+    
+
+    def evaluate(self, test_dataset, model_path=None, ensemble_dir=None):
+        """
+        Se 'ensemble_dir' for fornecido, carrega todos os modelos dentro dele
+        e faz a média das probabilidades (soft voting).
+        """
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=self.config.get('batch_size', 32),
+            shuffle=False,
+            num_workers=4,
+            collate_fn=self.custom_collate_fn
+        )
+
+        all_probs = []
+        all_targets = []
+        test_loss = 0.0
+        threshold = getattr(self, 'avg_threshold', 0.5)
+        print(f"Usando threshold = {threshold:.4f} para o evaluation")
+
+        # === Caso ensemble de vários folds ===
+        model_paths = []
+        if ensemble_dir is not None and os.path.isdir(ensemble_dir):
+            model_paths = [
+                os.path.join(ensemble_dir, f) for f in os.listdir(ensemble_dir)
+                if f.endswith(".pth")
+            ]
+            model_paths.sort()
+            print(f"Ensemble ativado ({len(model_paths)} modelos encontrados)")
+        elif model_path:
+            model_paths = [model_path]
+            print(f"Avaliando modelo único: {model_path}")
+        else:
+            raise ValueError("É necessário fornecer 'model_path' ou 'ensemble_dir'.")
+
+        self.model.eval()
+
+        with torch.no_grad():
+            for data, targets in test_loader:
+                data, targets = data.to(self.config['device']), targets.float().to(self.config['device'])
+                all_targets.extend(targets.cpu().numpy())
+
+                # acumular probabilidades de todos os modelos
+                probs_sum = torch.zeros_like(targets, dtype=torch.float32).to(self.config['device'])
+
+                for model_pth in model_paths:
+                    state_dict = torch.load(model_pth, map_location=self.config['device'])
+                    self.model.load_state_dict(state_dict)
+                    self.model.eval()
+                    outputs = self.model(data).squeeze(-1)
+                    probs = torch.sigmoid(outputs)
+                    probs_sum += probs
+
+                # média das probabilidades (soft voting)
+                probs_avg = probs_sum / len(model_paths)
+
+                all_probs.extend(probs_avg.cpu().numpy())
+
+        # Converter e aplicar threshold
+        all_probs = np.array(all_probs)
+        all_targets = np.array(all_targets).astype(int)
+        preds = (all_probs > threshold).astype(int)
+
+        # Métricas
+        accuracy = accuracy_score(all_targets, preds)
+        precision = precision_score(all_targets, preds, zero_division=0)
+        recall = recall_score(all_targets, preds, zero_division=0)
+        f1 = f1_score(all_targets, preds, zero_division=0)
+        auc_roc = roc_auc_score(all_targets, all_probs) if len(np.unique(all_targets)) > 1 else None
+        conf_matrix = confusion_matrix(all_targets, preds)
+
+        print("\n=== Ensemble Evaluation Results ===")
+        print(f"Accuracy:  {accuracy:.4f}")
+        print(f"Precision: {precision:.4f}")
+        print(f"Recall:    {recall:.4f}")
+        print(f"F1-Score:  {f1:.4f}")
+        print(f"AUC-ROC:   {auc_roc:.4f}" if auc_roc else "AUC-ROC: N/A")
+        print("Confusion Matrix:\n", conf_matrix)
+
+        # ======== Plot da matriz de confusão ========
+        os.makedirs("saved_models/plot", exist_ok=True)
+        disp = ConfusionMatrixDisplay(conf_matrix)
+        disp.plot(cmap='Blues')
+        plt.title("Confusion Matrix - Test Set")
+        plt.savefig("saved_models/plot/test_confusion_matrix.png")
+        plt.close()
+
+        # ======== Plot da curva ROC ========
+        if auc_roc is not None:
+            fpr, tpr, _ = roc_curve(all_targets, all_probs)
+            plt.figure(figsize=(6, 6))
+            plt.plot(fpr, tpr, label=f"ROC Curve (AUC = {auc_roc:.4f})", lw=2)
+            plt.plot([0, 1], [0, 1], color='gray', linestyle='--', label="Random Classifier")
+            plt.xlabel("False Positive Rate")
+            plt.ylabel("True Positive Rate")
+            plt.title("ROC Curve - Test Set")
+            plt.legend(loc="lower right")
+            plt.grid(True, linestyle='--', alpha=0.7)
+            plt.tight_layout()
+            plt.savefig("saved_models/plot/test_roc_curve.png")
+            plt.close()
+            print("ROC curve saved to saved_models/plot/test_roc_curve.png")
+        
+        # ======== Salvar métricas ========
+        results = {
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "auc_roc": auc_roc,
+            "confusion_matrix": conf_matrix.tolist(),
+        }
+
+        os.makedirs("saved_models/metrics", exist_ok=True)
+        metrics_path = os.path.join("saved_models/metrics", "test_metrics.json")
+        try:
+            with open(metrics_path, "w") as jf:
+                json.dump(results, jf, indent=2)
+            print(f"Metrics saved to {metrics_path}")
+        except Exception as e:
+            print(f"Erro ao salvar métricas em JSON: {e}")
+    
+        return results
+    
+
+    def evaluate_bkp(self, test_dataset, model_path=None):
         if model_path:
             self.model.load_state_dict(torch.load(model_path, map_location=self.config['device']))
             print(f"Modelo carregado de: {model_path}")
@@ -349,14 +505,31 @@ class TrainAndEvalWorker:
         print(conf_matrix)
         print(f"{'='*50}")
 
-        # salvar matriz de confusão como imagem
+        # ======== Plot da matriz de confusão ========
         os.makedirs("saved_models/plot", exist_ok=True)
         disp = ConfusionMatrixDisplay(conf_matrix)
         disp.plot(cmap='Blues')
         plt.title("Confusion Matrix - Test Set")
         plt.savefig("saved_models/plot/test_confusion_matrix.png")
         plt.close()
-        ####
+
+        # ======== Plot da curva ROC ========
+        if auc_roc is not None:
+            fpr, tpr, _ = roc_curve(all_targets, all_probs)
+            plt.figure(figsize=(6, 6))
+            plt.plot(fpr, tpr, label=f"ROC Curve (AUC = {auc_roc:.4f})", lw=2)
+            plt.plot([0, 1], [0, 1], color='gray', linestyle='--', label="Random Classifier")
+            plt.xlabel("False Positive Rate")
+            plt.ylabel("True Positive Rate")
+            plt.title("ROC Curve - Test Set")
+            plt.legend(loc="lower right")
+            plt.grid(True, linestyle='--', alpha=0.7)
+            plt.tight_layout()
+            plt.savefig("saved_models/plot/test_roc_curve.png")
+            plt.close()
+            print("ROC curve saved to saved_models/plot/test_roc_curve.png")
+
+        # ======== Salvar métricas ========
         results = {
             'test_loss': float(avg_test_loss),
             'accuracy': float(accuracy),
